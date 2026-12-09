@@ -25,6 +25,13 @@ const { makeImportQueueKey, isDuplicatePendingImport } = require("./utils/import
 const { isTleSessionPath, loadSessionFromPath } = require("./session-file");
 const { shouldHideWindowOnClose, restoreOrCreateWindow } = require("./utils/app-lifecycle");
 const { createFatalRecovery } = require("./utils/fatal-recovery");
+const {
+  classifySqliteError,
+  createCrashHistory,
+  createRunSentinel,
+  countCrashDumps,
+  buildPreviousRunNotice,
+} = require("./utils/crash-history");
 const { buildMenu: _buildMenu } = require("./menu");
 const packageMeta = require("../package.json");
 
@@ -80,6 +87,33 @@ try {
   dbg("INIT", "Local crash reporter unavailable", { message: err?.message });
 }
 
+// ── Crash history ─────────────────────────────────────────────────────────────
+// Persistent, local-only record of failures, plus a sentinel that exposes a previous run
+// that never reached a clean quit (the only signal for a native crash in better-sqlite3).
+const crashHistory = createCrashHistory({
+  userDataPath: app.getPath("userData"),
+  version: packageMeta.version,
+});
+const runSentinel = createRunSentinel({
+  userDataPath: app.getPath("userData"),
+  version: packageMeta.version,
+});
+let previousRunNotice = null;
+let _isSecondInstance = false;
+
+/**
+ * Record an incident and, for a SQLite failure tied to a tab, tell the renderer so the
+ * examiner learns about it while it is still on screen. Repeats are suppressed by the
+ * history, so a tab failing on every query produces one notice rather than a flood.
+ */
+function reportIncident(incident) {
+  const entry = crashHistory.record(incident);
+  if (entry?.sqliteCode && entry.tabId) {
+    safeSend("db-incident", { tabId: entry.tabId, code: entry.sqliteCode, message: entry.message });
+  }
+  return entry;
+}
+
 // ── Safe IPC helpers ──────────────────────────────────────────────────────────
 function safeHandle(channel, handler) {
   ipcMain.handle(channel, async (event, ...args) => {
@@ -92,6 +126,13 @@ function safeHandle(channel, handler) {
       return result;
     } catch (err) {
       dbg("IPC", `← ${channel} ERROR`, { message: err?.message, stack: err?.stack });
+      if (classifySqliteError(err).isSqlite) {
+        reportIncident({
+          origin: `ipc:${channel}`,
+          error: err,
+          tabId: typeof args?.[0]?.tabId === "string" ? args[0].tabId : null,
+        });
+      }
       return { __ipcError: true, message: err?.message || "Unknown error" };
     }
   });
@@ -134,7 +175,17 @@ safeHandle("open-external", (_event, { url } = {}) => {
   return { ok: true };
 });
 
-const jobManager = new JobManager({ safeSend, dbg });
+const jobManager = new JobManager({
+  safeSend,
+  dbg,
+  onWorkerFailure: ({ error, how, jobType, tabId, filePath }) => reportIncident({
+    origin: `worker:${jobType || "unknown"}:${how}`,
+    error,
+    tabId,
+    filePath,
+    jobType,
+  }),
+});
 const fatalRecovery = createFatalRecovery({
   app,
   dialog,
@@ -143,6 +194,7 @@ const fatalRecovery = createFatalRecovery({
   dbg,
   flushLogSync,
   debugLogPath,
+  crashHistory,
 });
 
 // Continuing after an uncaught exception leaves Node/Electron in an undefined state.
@@ -222,6 +274,25 @@ function flushPendingStartupWork() {
     enqueueImport(filePath);
   }
 }
+
+// Shown once per launch, after a run that did not end cleanly.
+safeHandle("get-previous-run-notice", () => {
+  const notice = previousRunNotice;
+  previousRunNotice = null;
+  return notice;
+});
+
+safeHandle("get-crash-history", () => ({
+  entries: crashHistory.readRecent(50),
+  historyPath: crashHistory.historyPath,
+}));
+
+safeHandle("show-crash-history-folder", () => {
+  const target = crashHistory.historyPath;
+  if (fs.existsSync(target)) shell.showItemInFolder(target);
+  else shell.openPath(path.dirname(target));
+  return true;
+});
 
 safeHandle("renderer-ready", () => {
   _rendererReady = true;
@@ -469,12 +540,19 @@ app.on("activate", () => {
 
 app.on("before-quit", () => {
   isQuitting = true;
+  runSentinel.end();
   jobManager.terminateAll();
   db.closeAll();
   // VT cache DB cleanup is handled by vt-handlers module
 });
 
 app.on("child-process-gone", (_event, details) => {
+  if (details?.reason !== "clean-exit") {
+    crashHistory.record({
+      origin: `child-process:${details?.type || "unknown"}`,
+      message: `${details?.name || details?.type || "Child"} process ended (${details?.reason}, exit code ${details?.exitCode})`,
+    });
+  }
   dbg("CRASH", "Electron child process gone", {
     type: details?.type,
     reason: details?.reason,
@@ -497,6 +575,7 @@ app.on("open-file", (event, filePath) => {
 if (process.platform === "win32") {
   const gotLock = app.requestSingleInstanceLock();
   if (!gotLock) {
+    _isSecondInstance = true;
     app.quit();
   } else {
     app.on("second-instance", (_event, argv) => {
@@ -624,6 +703,9 @@ function createWindow() {
     mainWindow.hide();
   });
 
+  // Windows logoff or shutdown ends the process without before-quit; that is not a crash.
+  mainWindow.on("session-end", () => { runSentinel.end(); });
+
   mainWindow.on("closed", () => { mainWindow = null; _rendererReady = false; });
 
   buildMenu();
@@ -736,5 +818,25 @@ app.whenReady().then(() => {
     copyright: "Copyright © Renzon Cruz and contributors",
   });
   _applyTempStorageEnv();
+  if (!_isSecondInstance) {
+    // A sentinel left behind means the previous run ended without a clean quit.
+    const previous = runSentinel.begin();
+    if (previous) {
+      let dumpDir = null;
+      try { dumpDir = app.getPath("crashDumps"); } catch { /* not available on every platform */ }
+      previousRunNotice = buildPreviousRunNotice({
+        previous,
+        incidents: crashHistory.readRecent(100),
+        dumpCount: countCrashDumps(dumpDir, previous.startedAt),
+        historyPath: crashHistory.historyPath,
+      });
+      dbg("CRASH", "Previous run did not exit cleanly", {
+        startedAt: previous.startedAt,
+        version: previous.version,
+        recorded: previousRunNotice?.recorded,
+        dumpCount: previousRunNotice?.dumpCount,
+      });
+    }
+  }
   createWindow();
 });

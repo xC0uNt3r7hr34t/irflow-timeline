@@ -4,8 +4,11 @@ const { workerResourceLimits } = require("../utils/worker-heap");
 const { deriveWorkerBudget } = require("../utils/worker-budget");
 
 class JobManager {
-  constructor({ safeSend, dbg, maxWorkers, maxHeavyWorkers } = {}) {
+  constructor({ safeSend, dbg, maxWorkers, maxHeavyWorkers, onWorkerFailure } = {}) {
     this.safeSend = safeSend || (() => {});
+    // Told about worker threads that die or throw, so they are recorded rather than only
+    // logged. A cancelled job is the examiner's own action and is never reported.
+    this.onWorkerFailure = typeof onWorkerFailure === "function" ? onWorkerFailure : null;
     this.dbg = dbg || (() => {});
     this.jobs = new Map();
     this.pending = [];
@@ -25,6 +28,19 @@ class JobManager {
       ? "constructor"
       : derived.source;
     this.dbg("JOB", "Worker budget initialized", this.metrics());
+  }
+
+  _reportWorkerFailure(job, error, how) {
+    if (!this.onWorkerFailure) return;
+    try {
+      this.onWorkerFailure({
+        error,
+        how,
+        jobType: job.type,
+        tabId: job.metadata?.tabId || null,
+        filePath: job.metadata?.filePath || null,
+      });
+    } catch { /* reporting a failure must never create another */ }
   }
 
   startWorkerJob({
@@ -262,6 +278,7 @@ class JobManager {
       job.status = job.status === "cancelling" ? "cancelled" : "failed";
       job.updatedAt = Date.now();
       job.error = err?.message || String(err);
+      if (job.status === "failed") this._reportWorkerFailure(job, err, "error");
       this._emitJob(job, { phase: job.status, error: job.error, done: true });
       const rejection = job.status === "cancelled" ? this._cancelError() : err;
       this._settleJob(job, "reject", rejection);
@@ -282,6 +299,7 @@ class JobManager {
           job.status = "failed";
           job.updatedAt = Date.now();
           job.error = `Worker exited before sending a terminal result (code ${code})`;
+          this._reportWorkerFailure(job, new Error(job.error), "exit");
           this._emitJob(job, { phase: "failed", error: job.error, done: true });
           this._settleJob(job, "reject", new Error(job.error));
         }

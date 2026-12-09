@@ -20,6 +20,7 @@ function createFatalRecovery({
   flushLogSync = () => {},
   debugLogPath = "",
   userDataPath,
+  crashHistory = null,
   now = () => Date.now(),
   relaunchGuardMs = DEFAULT_RELAUNCH_GUARD_MS,
   stableStartMs = DEFAULT_STABLE_START_MS,
@@ -81,6 +82,8 @@ function createFatalRecovery({
 
     dbg("CRASH", "Fatal application error", diagnostic);
     _writeMarker(diagnostic);
+    // The marker above is cleared after a stable start; the history is what stays.
+    try { crashHistory?.record({ origin, error: err, fatal: true, relaunching }); } catch { /* never block recovery */ }
 
     // Only synchronous, best-effort cleanup is safe after an uncaught exception.
     try { jobManager?.terminateAll?.(); } catch (cleanupError) {

@@ -39,6 +39,7 @@ import StatusBar from "./components/StatusBar.jsx";
 import SelectionBar from "./components/SelectionBar.jsx";
 import { Overlay, ColorModal, ColModal, ShortModal, SheetModal, TableModal, ImportProgress, makeModalStyles } from "./components/InlineModals.jsx";
 import LocateFilesModal from "./components/LocateFilesModal.jsx";
+import CrashHistoryModal from "./components/CrashHistoryModal.jsx";
 import { ConfirmDialog, ToastContainer, Loading } from "./components/primitives/index.js";
 import useToastStore, { toast } from "./store/useToastStore.js";
 import { confirm } from "./store/useConfirmStore.js";
@@ -445,6 +446,11 @@ export default function App() {
   const pendingSessionRestoreRef = useRef(null);
   // Settles the promise a restore is waiting on while the Locate files dialog is open.
   const locateResolverRef = useRef(null);
+  // Tabs a database-error notice has already been shown for.
+  const dbIncidentSeenRef = useRef(new Set());
+  // Latest tabs for IPC listeners registered once at mount, which would otherwise see a stale list.
+  const tabsRef = useRef([]);
+  tabsRef.current = tabs;
   const autoSaveInFlightRef = useRef(false);
   const autoSaveQueuedRef = useRef(false);
   // Surfaced in the status bar so the examiner can see crash protection is alive.
@@ -1256,6 +1262,20 @@ export default function App() {
         pendingCapabilityRef.current.tabId = tabId;
       }
     });
+    // A SQLite failure was recorded against one tab. Say so once per tab rather than on
+    // every failing query, and point at where the details are.
+    listen(tle.onDbIncident, ({ tabId, code }) => {
+      if (!tabId || dbIncidentSeenRef.current.has(tabId)) return;
+      dbIncidentSeenRef.current.add(tabId);
+      const tabName = tabsRef.current.find((t) => t.id === tabId)?.name;
+      toast.warning(`Database error${code ? ` (${code})` : ""}`, {
+        detail: `${tabName ? `"${tabName}"` : "A tab"} hit a database error. It has been recorded; if this tab misbehaves, save the session and restart.`,
+        actionLabel: "Crash history",
+        onAction: () => setModal(openSimpleModal("crashHistory")),
+        ttl: 12000,
+      });
+    });
+    listen(tle.onTriggerCrashHistory, () => setModal(openSimpleModal("crashHistory")));
     // The volume a file was read from, reported once the import is already running.
     listen(tle.onImportSource, ({ tabId, source }) => {
       if (!tabId || !source) return;
@@ -1634,6 +1654,10 @@ export default function App() {
     // Every listener above is now attached, so the main process can release the work it
     // buffered during startup (a .tle restore or a file opened by double-click).
     tle.rendererReady?.();
+    // If the previous run did not end cleanly, say so now that there is a window to say it in.
+    tle.getPreviousRunNotice?.().then((notice) => {
+      if (notice && !notice.__ipcError) setModal(openSimpleModal("crashHistory", { notice }));
+    }).catch(() => {});
 
     return () => {
       for (const unsub of unsubs.splice(0)) {
@@ -3627,6 +3651,7 @@ export default function App() {
           onFinish={(paths) => { locateResolverRef.current?.(paths); locateResolverRef.current = null; }}
         />
       )}
+      {modal?.type === "crashHistory" && <CrashHistoryModal th={th} ms={ms} tle={tle} />}
       <ConfirmDialog />
       <ToastContainer />
     </>

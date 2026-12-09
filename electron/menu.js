@@ -303,6 +303,10 @@ function buildMenu(deps) {
           click: () => mainWindow?.webContents.send("trigger-shortcuts"),
         },
         {
+          label: "Crash History...",
+          click: () => mainWindow?.webContents.send("trigger-crash-history"),
+        },
+        {
           label: "Check for Updates...",
           click: () => {
             if (activeWindow()) safeSend("trigger-check-for-updates");

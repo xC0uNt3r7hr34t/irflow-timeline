@@ -28,6 +28,11 @@ contextBridge.exposeInMainWorld("tle", {
   // Announce that the renderer's IPC listeners are attached. The main process holds
   // startup work (a .tle restore, a file opened by double-click) until this lands.
   rendererReady: () => ipcRenderer.invoke("renderer-ready"),
+  getPreviousRunNotice: () => ipcRenderer.invoke("get-previous-run-notice"),
+  getCrashHistory: () => ipcRenderer.invoke("get-crash-history"),
+  showCrashHistoryFolder: () => ipcRenderer.invoke("show-crash-history-folder"),
+  onDbIncident: (cb) => onIpc("db-incident", cb),
+  onTriggerCrashHistory: (cb) => onIpcNoArgs("trigger-crash-history", cb),
   // File operations
   openFileDialog: () => ipcRenderer.invoke("open-file-dialog"),
   openAiSource: (filePath, lineNumber) => ipcRenderer.invoke("open-ai-source", { filePath, lineNumber }),

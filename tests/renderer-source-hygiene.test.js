@@ -153,7 +153,7 @@ test("IPC-driven overlays mount in the empty state as well as the main view", ()
 
   // Each overlay belongs to the shared mount only; a second copy in one branch would put it
   // back on a single render path (and double-mount it on the other).
-  for (const overlay of ["SheetModal", "TableModal", "LocateFilesModal", "ConfirmDialog", "ToastContainer"]) {
+  for (const overlay of ["SheetModal", "TableModal", "LocateFilesModal", "CrashHistoryModal", "ConfirmDialog", "ToastContainer"]) {
     const mounts = [...app.matchAll(new RegExp(`<${overlay}[\\s/>]`, "g"))].length;
     assert.equal(mounts, 1, `${overlay} should be mounted once, inside globalOverlays (found ${mounts})`);
   }

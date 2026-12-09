@@ -17,6 +17,8 @@ const {
   readSessionWithBackup,
 } = require("../utils/session-persistence");
 const { diffTabTitle } = require("../db/diff-tabs");
+const { listVolumes, invalidateVolumeCache } = require("../utils/volume-info");
+const { resolveSessionTabs, remapUnderRoot } = require("../utils/session-path-resolver");
 
 function sessionStatePath() {
   try { return path.join(app.getPath("userData"), "session-state.json"); } catch { return null; }
@@ -649,6 +651,53 @@ function registerSessionHandlers(safeHandle, safeSend, ctx) {
     notifySkippedDirectories(skippedDirs);
     const { enqueued, scopePending } = enqueuePlannedImports(supported, enqueueImport);
     return { imported: enqueued, skippedDirs, scopePending };
+  });
+
+  // Work out where each file in a saved session lives now. Resolution is by volume serial
+  // number first, so a mounted image that came back under another drive letter is found
+  // and a letter that now holds a different volume is not trusted. See
+  // utils/session-path-resolver.js for the rules.
+  const volumeLister = ctx.listVolumes || listVolumes;
+  // Filesystem probes, overridable so drive-letter paths can be exercised off Windows.
+  const pathProbe = ctx.pathProbe || {
+    exists: (p) => { try { return fs.existsSync(p); } catch { return false; } },
+    stat: (p) => {
+      try { const st = fs.statSync(p); return { size: st.size, mtimeMs: st.mtimeMs }; } catch { return null; }
+    },
+  };
+  safeHandle("resolve-session-paths", async (_event, { tabs, refresh } = {}) => {
+    if (refresh) invalidateVolumeCache();
+    const volumes = await volumeLister({ refresh: !!refresh });
+    const { exists, stat } = pathProbe;
+    const safeTabs = (Array.isArray(tabs) ? tabs : []).map((t) => ({
+      filePath: typeof t?.filePath === "string" ? t.filePath : "",
+      source: t?.source && typeof t.source === "object" ? t.source : null,
+    }));
+    return resolveSessionTabs(safeTabs, { volumes, exists, stat });
+  });
+
+  // Folder picker for "Locate missing files". Directory-only: a file+folder dialog
+  // collapses into a folder picker on Windows anyway, and this one wants a folder.
+  safeHandle("pick-relocation-root", async (_event, { title } = {}) => {
+    const result = await dialog.showOpenDialog(_activeWindow(), openDialogOptions({
+      properties: ["openDirectory"],
+      title: typeof title === "string" && title ? title : "Locate the folder that holds these files",
+      buttonLabel: "Use this folder",
+    }));
+    if (result.canceled || !result.filePaths?.length) return { canceled: true };
+    return { path: result.filePaths[0] };
+  });
+
+  // Find each saved file under a folder the examiner picked for one volume.
+  safeHandle("remap-session-paths", async (_event, { root, items } = {}) => {
+    if (typeof root !== "string" || !root) return { error: "No folder was chosen." };
+    const { exists } = pathProbe;
+    return {
+      items: (Array.isArray(items) ? items : []).map((item) => ({
+        index: item?.index,
+        path: typeof item?.relPath === "string" ? remapUnderRoot(item.relPath, root, exists) : null,
+      })),
+    };
   });
 
   // Import file for session restore (no dialog)

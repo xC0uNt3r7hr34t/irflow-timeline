@@ -184,6 +184,10 @@ contextBridge.exposeInMainWorld("tle", {
   loadAutoSave: () => ipcRenderer.invoke("load-auto-save"),
   clearAutoSave: () => ipcRenderer.invoke("clear-auto-save"),
   importFileForRestore: (filePath, sheetName, tableName) => ipcRenderer.invoke("import-file-for-restore", { filePath, sheetName, tableName }),
+  resolveSessionPaths: (tabs, options) => ipcRenderer.invoke("resolve-session-paths", { tabs, refresh: !!options?.refresh }),
+  pickRelocationRoot: (title) => ipcRenderer.invoke("pick-relocation-root", { title }),
+  remapSessionPaths: (root, items) => ipcRenderer.invoke("remap-session-paths", { root, items }),
+  onImportSource: (cb) => onIpc("import-source", cb),
 
   // Filter presets (persistent)
   loadFilterPresets: () => ipcRenderer.invoke("load-filter-presets"),

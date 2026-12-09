@@ -11,6 +11,7 @@ const os = require("os");
 const { dialog } = require("electron");
 const { dbg } = require("./logger");
 const { resolveTempDir } = require("./utils/temp-dir");
+const { describeSource } = require("./utils/volume-info");
 
 // Align with db.js isLargeFile (>5GB): FTS skipped, timestamp-only eager indexes.
 const LARGE_FILE_WARN_BYTES = 5 * 1024 * 1024 * 1024;
@@ -301,6 +302,15 @@ async function startImport(filePath, tabId, fileName, sheetName, preFileSize, de
     sheetName: sheetName || null,
     tableName: tableName || null,
   });
+
+  // Remember which volume this file came from so a saved session can find it again after
+  // a mounted image returns under another drive letter. Captured now rather than at save
+  // time (one letter can hold different volumes over a long run), and deliberately not
+  // awaited: the volume query takes about a second the first time and must not delay the
+  // progress screen.
+  describeSource(filePath)
+    .then((source) => safeSend("import-source", { tabId, source }))
+    .catch((err) => dbg("IMPORT", "describeSource failed", { message: err?.message }));
 
   try {
     dbg("IMPORT", `starting import worker...`);

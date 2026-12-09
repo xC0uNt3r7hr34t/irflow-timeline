@@ -38,6 +38,7 @@ import FilterBar, { SearchOptionsBar } from "./components/FilterBar.jsx";
 import StatusBar from "./components/StatusBar.jsx";
 import SelectionBar from "./components/SelectionBar.jsx";
 import { Overlay, ColorModal, ColModal, ShortModal, SheetModal, TableModal, ImportProgress, makeModalStyles } from "./components/InlineModals.jsx";
+import LocateFilesModal from "./components/LocateFilesModal.jsx";
 import { ConfirmDialog, ToastContainer, Loading } from "./components/primitives/index.js";
 import useToastStore, { toast } from "./store/useToastStore.js";
 import { confirm } from "./store/useConfirmStore.js";
@@ -442,6 +443,8 @@ export default function App() {
   const [autoRestorable, setAutoRestorable] = useState(null);
   const pendingRestoresRef = useRef({});
   const pendingSessionRestoreRef = useRef(null);
+  // Settles the promise a restore is waiting on while the Locate files dialog is open.
+  const locateResolverRef = useRef(null);
   const autoSaveInFlightRef = useRef(false);
   const autoSaveQueuedRef = useRef(false);
   // Surfaced in the status bar so the examiner can see crash protection is alive.
@@ -1252,6 +1255,11 @@ export default function App() {
       if (pendingCapabilityRef.current && pendingCapabilityRef.current.tabId == null) {
         pendingCapabilityRef.current.tabId = tabId;
       }
+    });
+    // The volume a file was read from, reported once the import is already running.
+    listen(tle.onImportSource, ({ tabId, source }) => {
+      if (!tabId || !source) return;
+      setTabs((prev) => prev.map((t) => (t.id === tabId ? { ...t, source } : t)));
     });
     listen(tle.onImportProgress, ({ tabId, fileName, rowsImported, percent, phase, bytesRead, totalBytes, statusDetail }) => {
       if (!tabId) return;
@@ -2093,6 +2101,7 @@ export default function App() {
       }
       sessionTabs.push({
         filePath: tab.filePath, name: tab.name, sheetName: tab.sheetName || null, tableName: tab.tableName || null,
+        source: tab.source || null,
         bookmarkedRowIds: bookmarkIds, tags, tagColors: tab.tagColors || {},
         columnFilters: tab.columnFilters, checkboxFilters: tab.checkboxFilters,
         colorRules: tab.colorRules, hiddenColumns: [...tab.hiddenColumns],
@@ -2111,6 +2120,38 @@ export default function App() {
     return { version: 1, savedAt: new Date().toISOString(), activeTabIndex: tabs.findIndex((t) => t.id === activeTab), tabs: sessionTabs };
   }, [tle, tabs, activeTab]);
 
+  // Resolve every saved file to a path that exists now. Returns one entry per tab (a path to
+  // open, or null to skip), or null if the examiner cancelled the restore. Anything that
+  // cannot be decided automatically is put to the examiner in the Locate files dialog.
+  const resolveRestorePaths = useCallback(async (savedTabs) => {
+    const asSaved = () => savedTabs.map((t) => t.filePath);
+    if (!tle?.resolveSessionPaths) return asSaved();
+    let resolved;
+    try {
+      resolved = await tle.resolveSessionPaths(savedTabs.map(({ filePath, source }) => ({ filePath, source })));
+    } catch { return asSaved(); }
+    if (!resolved || resolved.__ipcError || !Array.isArray(resolved.results)) return asSaved();
+
+    for (const move of resolved.relocated || []) {
+      const what = move.label ? `"${move.label}"` : `Drive ${move.from}:`;
+      toast.info(`${what} is now ${move.to}:`, {
+        detail: `${move.count} file${move.count === 1 ? "" : "s"} found on ${move.to}: instead of ${move.from}:.${move.unverified ? " This session predates volume matching, so the match is by path only." : ""}`,
+        ttl: 9000,
+      });
+    }
+    if (!resolved.groups?.length) return resolved.results.map((r) => r.path);
+
+    return new Promise((resolve) => {
+      locateResolverRef.current = resolve;
+      setModal(openSimpleModal("locateFiles", {
+        tabs: savedTabs.map(({ filePath, name, source }) => ({ filePath, name, source })),
+        results: resolved.results,
+        groups: resolved.groups,
+        decisions: {},
+      }));
+    });
+  }, [tle]);
+
   // Restore an already-loaded session payload (shared by manual + auto-restore).
   const restoreFromSession = useCallback(async (session) => {
     if (!session || session.error) {
@@ -2118,12 +2159,26 @@ export default function App() {
       return false;
     }
     if (session.version !== 1) { toast.error("Unsupported session version"); return false; }
+    // Find each file by the volume it came from before touching the open tabs: a mounted
+    // image may be back under a different drive letter, a letter can now hold another
+    // volume, and cancelling the Locate files dialog must leave the workspace as it was.
+    const restorePaths = await resolveRestorePaths(session.tabs);
+    if (!restorePaths) {
+      toast.info("Session restore cancelled", { detail: "No files were opened." });
+      return false;
+    }
     for (const tab of tabs) await tle.closeTab(tab.id);
     setTabs([]); setActiveTab(null);
     const restoreMap = {};
     const orderedTabIds = [];
-    for (const savedTab of session.tabs) {
-      const result = await tle.importFileForRestore(savedTab.filePath, savedTab.sheetName, savedTab.tableName);
+    for (let i = 0; i < session.tabs.length; i++) {
+      const savedTab = session.tabs[i];
+      const target = restorePaths[i];
+      if (!target) {
+        toast.warning(`Skipping "${savedTab.name}"`, { detail: "The file was not located." });
+        continue;
+      }
+      const result = await tle.importFileForRestore(target, savedTab.sheetName, savedTab.tableName);
       if (result.error) { toast.warning(`Skipping "${savedTab.name}"`, { detail: String(result.error) }); continue; }
       orderedTabIds.push(result.tabId);
       restoreMap[result.tabId] = savedTab;
@@ -2139,7 +2194,7 @@ export default function App() {
       return false;
     }
     return true;
-  }, [tle, tabs]);
+  }, [tle, tabs, resolveRestorePaths]);
 
   const handleSaveSession = useCallback(async () => {
     if (!tle) return;
@@ -3566,6 +3621,12 @@ export default function App() {
     <>
       {modal?.type === "sheets" && <SheetModal th={th} ms={ms} tle={tle} />}
       {modal?.type === "tables" && <TableModal th={th} ms={ms} tle={tle} />}
+      {modal?.type === "locateFiles" && (
+        <LocateFilesModal
+          th={th} ms={ms} tle={tle}
+          onFinish={(paths) => { locateResolverRef.current?.(paths); locateResolverRef.current = null; }}
+        />
+      )}
       <ConfirmDialog />
       <ToastContainer />
     </>

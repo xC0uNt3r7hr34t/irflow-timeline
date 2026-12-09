@@ -2142,9 +2142,35 @@ export default function App() {
   }, [tle, tabs]);
 
   const handleSaveSession = useCallback(async () => {
-    if (!tle || tabs.length === 0) return;
-    const payload = await buildSessionPayload();
-    await tle.saveSession(payload);
+    if (!tle) return;
+    if (tabs.length === 0) {
+      toast.warning("Nothing to save", { detail: "Open at least one timeline before saving a session." });
+      return;
+    }
+    let result;
+    try {
+      const payload = await buildSessionPayload();
+      if (payload.tabs.length === 0) {
+        toast.warning("Nothing to save yet", { detail: "Wait for a timeline to finish importing, then save the session." });
+        return;
+      }
+      result = await tle.saveSession(payload);
+    } catch (err) {
+      toast.error("Could not save session", { detail: err?.message || String(err) });
+      return;
+    }
+    if (!result || result.canceled) return;
+    // safeHandle resolves rather than rejects when the main process throws, so a failure
+    // arrives as a value and has to be checked explicitly.
+    const failure = result.error || (result.__ipcError ? result.message : null);
+    if (failure) {
+      toast.error("Could not save session", { detail: failure });
+      return;
+    }
+    toast.success("Session saved", {
+      detail: `${formatNumber(result.tabCount ?? 0)} tab${result.tabCount === 1 ? "" : "s"} written to ${result.path}`,
+      ttl: 8000,
+    });
   }, [tle, tabs, buildSessionPayload]);
 
   const handleLoadSession = useCallback(async (session) => {

@@ -102,6 +102,25 @@ test("a modal type is rendered either inline or as a component, never both", () 
 });
 
 /**
+ * save-session reports its outcome as a value (safeHandle turns a throw into a resolved
+ * {__ipcError}), so a caller that ignores the result makes a failed save look identical to
+ * a successful one. This edit was once lost silently, so pin that the renderer reads it.
+ */
+test("Save Session reports the outcome of tle.saveSession to the user", () => {
+  const app = fs.readFileSync(APP_JSX, "utf8");
+  const start = app.indexOf("const handleSaveSession = useCallback(");
+  assert.ok(start !== -1, "handleSaveSession not found");
+  const body = app.slice(start, app.indexOf("const handleLoadSession", start));
+
+  assert.match(body, /await tle\.saveSession\(/);
+  assert.match(body, /result\.canceled/, "cancellation must be told apart from failure");
+  assert.match(body, /result\.error/, "a returned error must be surfaced");
+  assert.match(body, /__ipcError/, "a main-process throw must be surfaced");
+  assert.match(body, /toast\.success\("Session saved"/, "success must be reported with the path");
+  assert.match(body, /toast\.error\("Could not save session"/);
+});
+
+/**
  * App.jsx returns early for the empty workspace, so it has two render paths. The sheet and
  * table pickers are opened by main-process IPC that adds nothing to `tabs` while it waits
  * for an answer, and import/session failures raise toasts from the same state — mounting
